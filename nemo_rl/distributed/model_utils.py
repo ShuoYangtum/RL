@@ -775,6 +775,39 @@ class AllGatherCPTensor(torch.autograd.Function):
         return grad_input, None, None  # , None
 
 
+@torch.no_grad()
+def _compute_tail_prob_distributed(
+    local_logits: torch.Tensor,
+    topk_global_logits: torch.Tensor,
+    tp_group: torch.distributed.ProcessGroup,
+) -> torch.Tensor:
+    """Compute teacher tail probability B = 1 - Σ_{i ∈ V_k} p_i from TP-sharded logits.
+
+    Args:
+        local_logits: [B, S, V_local] - TP-sharded logits
+        topk_global_logits: [B, S, k] - global top-k raw logits (already gathered)
+        tp_group: tensor-parallel process group
+
+    Returns:
+        tail_prob: [B, S] - per-position tail probability
+    """
+    logits_f32 = local_logits.to(dtype=torch.float32)
+    local_max = logits_f32.amax(-1, keepdim=True)
+    torch.distributed.all_reduce(
+        local_max, op=torch.distributed.ReduceOp.MAX, group=tp_group
+    )
+    shifted = logits_f32 - local_max
+    sum_exp = shifted.exp().sum(-1, keepdim=True)
+    torch.distributed.all_reduce(
+        sum_exp, op=torch.distributed.ReduceOp.SUM, group=tp_group
+    )
+    log_Z = local_max + sum_exp.log()  # [B, S, 1]
+
+    topk_log_probs = topk_global_logits.to(dtype=torch.float32) - log_Z
+    S_k = topk_log_probs.exp().sum(-1)  # [B, S]
+    return (1.0 - S_k).clamp(min=0.0)
+
+
 def get_logprobs_from_vocab_parallel_logits(
     vocab_parallel_logits: DTensor,
     input_ids: torch.Tensor | DTensor,
@@ -1049,6 +1082,86 @@ class ChunkedDistributedEntropy(torch.autograd.Function):
 
             # dH/dz = softmax * (log_probs - H_all)
             grad_chunk = softmax_output * (log_probs - H_local.unsqueeze(-1))
+            grad_chunk.mul_(grad_output[:, s0:s1].unsqueeze(-1))
+            grads.append(grad_chunk)
+
+        grad_input = torch.cat(grads, dim=1) if len(grads) > 1 else grads[0]
+        return grad_input, None, None, None
+
+
+class ChunkedDistributedSumOfSquaredProbs(torch.autograd.Function):
+    """Compute Σ_i softmax(z_i)² across TP with chunking over sequence.
+
+    Used by ACP (Adaptive Continuous Penalty) to compute the square penalty
+    Σ_{i ∉ V_k} q_i² = (Σ_i q_i²) - (Σ_{i ∈ V_k} q_i²).
+
+    Forward returns [B, S] tensor of global sum of squared probabilities;
+    backward propagates through logits.
+    """
+
+    @staticmethod
+    def forward(  # pyrefly: ignore[bad-override]
+        ctx: Any,
+        vocab_parallel_logits: torch.Tensor,  # [B, S, V_local]
+        chunk_size: int,
+        tp_group: torch.distributed.ProcessGroup,
+        inference_only: bool = False,
+    ) -> torch.Tensor:
+        B, S, _ = vocab_parallel_logits.shape
+        num_chunks = (int(S) + chunk_size - 1) // chunk_size
+        out_chunks: list[torch.Tensor] = []
+
+        for chunk_idx in range(num_chunks):
+            s0 = chunk_idx * chunk_size
+            s1 = min(int(S), (chunk_idx + 1) * chunk_size)
+
+            logits = vocab_parallel_logits[:, s0:s1, :].to(dtype=torch.float32)
+            log_probs = _compute_distributed_log_softmax(logits, group=tp_group)
+            probs = log_probs.exp()
+            sq_local = (probs * probs).sum(dim=-1)  # [B, Sc]
+            torch.distributed.all_reduce(
+                sq_local, op=torch.distributed.ReduceOp.SUM, group=tp_group
+            )
+            out_chunks.append(sq_local)
+
+        sq_all = (
+            torch.cat(out_chunks, dim=1) if len(out_chunks) > 1 else out_chunks[0]
+        )
+
+        if not inference_only:
+            ctx.save_for_backward(vocab_parallel_logits)
+            ctx.chunk_size = int(chunk_size)
+            ctx.tp_group = tp_group
+
+        return sq_all.contiguous()
+
+    @staticmethod
+    def backward(
+        ctx: Any, *grad_outputs: torch.Tensor
+    ) -> tuple[torch.Tensor, None, None, None]:
+        grad_output = grad_outputs[0]  # [B, S]
+        (vocab_parallel_logits,) = ctx.saved_tensors
+        chunk_size: int = ctx.chunk_size
+        tp_group = ctx.tp_group
+
+        B, S, V_local = vocab_parallel_logits.shape
+        num_chunks = (int(S) + chunk_size - 1) // chunk_size
+        grads: list[torch.Tensor] = []
+
+        for chunk_idx in range(num_chunks):
+            s0 = chunk_idx * chunk_size
+            s1 = min(int(S), (chunk_idx + 1) * chunk_size)
+
+            logits = vocab_parallel_logits[:, s0:s1, :].to(dtype=torch.float32)
+            log_probs = _compute_distributed_log_softmax(logits, group=tp_group)
+            probs = log_probs.exp()
+            sq_all_chunk = (probs * probs).sum(dim=-1)
+            torch.distributed.all_reduce(
+                sq_all_chunk, op=torch.distributed.ReduceOp.SUM, group=tp_group
+            )
+
+            # d(Σ_j p_j²)/dz_i = 2 * p_i * (p_i - Σ_j p_j²)
+            grad_chunk = 2.0 * probs * (probs - sq_all_chunk.unsqueeze(-1))
             grad_chunk.mul_(grad_output[:, s0:s1].unsqueeze(-1))
             grads.append(grad_chunk)
 

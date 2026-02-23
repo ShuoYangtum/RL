@@ -12,9 +12,11 @@ distillation:
     seed: 42
 
 loss_fn:
-    kl_type: "mixed" # forward, reverse, mixed
+    kl_type: "forward" # forward, reverse, mixed (used when acp_enabled is false)
     mixed_kl_weight: 0.5 # when kl_type is "mixed", this is the weight of the forward KL
-    zero_outside_topk: false # zero out the teacher logits outside the top k when calculate forward KL loss
+    acp_enabled: true # enable Adaptive Continuous Penalty mode
+    acp_square_penalty_weight: 1.0 # λ1: weight for per-token square penalty on non-top-k tokens
+    acp_excess_penalty_weight: 1.0 # λ2: weight for total probability excess penalty
 
 checkpointing:
     enabled: true

@@ -45,6 +45,7 @@ class TopkLogitsOutputSpec(TypedDict):
 
     topk_logits: torch.Tensor
     topk_indices: torch.Tensor
+    topk_tail_prob: torch.Tensor  # B = 1 - Σ_{i ∈ V_k} p_i, shape [B, S]
 
 
 class PolicyInterface(ABC):

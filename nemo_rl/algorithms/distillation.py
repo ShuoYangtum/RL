@@ -639,6 +639,9 @@ def distillation_train(
                     )
                     train_data["teacher_topk_logits"] = teacher_topk["topk_logits"]
                     train_data["teacher_topk_indices"] = teacher_topk["topk_indices"]
+                    train_data["teacher_topk_tail_prob"] = teacher_topk[
+                        "topk_tail_prob"
+                    ]
 
                 print("▶ Preparing for training...")
                 with timer.time("training_prep"):

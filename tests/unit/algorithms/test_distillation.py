@@ -51,6 +51,7 @@ def mock_components():
     teacher_policy.get_topk_logits.return_value = {
         "topk_logits": torch.randn(2, 10, 64),
         "topk_indices": torch.randint(0, 8, (2, 10, 64)),
+        "topk_tail_prob": torch.rand(2, 10) * 0.1,
     }
 
     # Set student_generation to None to avoid Ray-related refit issues
@@ -109,7 +110,9 @@ def mock_components():
         {
             "kl_type": "forward",
             "mixed_kl_weight": 0.5,
-            "zero_outside_topk": False,
+            "acp_enabled": False,
+            "acp_square_penalty_weight": 1.0,
+            "acp_excess_penalty_weight": 1.0,
         }
     )
 
@@ -150,7 +153,9 @@ def mock_components():
         "loss_fn": {
             "kl_type": "forward",
             "mixed_kl_weight": 0.5,
-            "zero_outside_topk": False,
+            "acp_enabled": False,
+            "acp_square_penalty_weight": 1.0,
+            "acp_excess_penalty_weight": 1.0,
         },
         "data": {
             "dataset_name": "test_dataset",

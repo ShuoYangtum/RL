@@ -49,6 +49,7 @@ from nemo_rl.algorithms.interfaces import LossFunction, LossType
 from nemo_rl.algorithms.loss_functions import SequencePackingLossWrapper
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
+    _compute_tail_prob_distributed,
     allgather_cp_sharded_tensor,
     distributed_vocab_topk,
     get_logprobs_from_vocab_parallel_logits,
@@ -1348,6 +1349,7 @@ class DTensorPolicyWorker:
 
         out_topk_vals = []
         out_topk_idx = []
+        out_topk_tail = []
         self.model.eval()
 
         with torch.no_grad():
@@ -1514,6 +1516,11 @@ class DTensorPolicyWorker:
                         )
                         # [B, S_cp, k]
 
+                        # Compute tail probability B = 1 - Σ_{i ∈ V_k} p_i
+                        tail_prob = _compute_tail_prob_distributed(
+                            local_logits, vals, tp_group
+                        )  # [B, S_cp]
+
                         cp_group = self.cp_mesh.get_group()
 
                         vals = allgather_cp_sharded_tensor(
@@ -1522,7 +1529,10 @@ class DTensorPolicyWorker:
                         idx = allgather_cp_sharded_tensor(
                             idx, cp_group, seq_dim=sequence_dim
                         )
-                        # [B, S, k]
+                        tail_prob = allgather_cp_sharded_tensor(
+                            tail_prob, cp_group, seq_dim=sequence_dim
+                        )
+                        # [B, S, k] / [B, S]
                     else:
                         # Compute top-k over full sequence length (do not drop last position)
                         if isinstance(logits, DTensor):
@@ -1540,17 +1550,22 @@ class DTensorPolicyWorker:
                                 vocab_start_index=vocab_start_index,
                                 vocab_end_index=vocab_end_index,
                             )
+
+                            tail_prob = _compute_tail_prob_distributed(
+                                local_logits, vals, tp_group
+                            )
                         else:
                             full_logits = logits.to(torch.float32)
                             vals, idx = torch.topk(full_logits, k=k, dim=-1)
+                            full_probs = torch.softmax(full_logits, dim=-1)
+                            topk_probs = full_probs.gather(-1, idx)
+                            tail_prob = (
+                                1.0 - topk_probs.sum(-1)
+                            ).clamp(min=0.0)
 
                 # Handle sequence packing unpacking
                 if self.enable_seq_packing:
                     # Unpack top-k results from packed format back to original batch format
-                    # vals: [1, packed_seq_len, k] -> [original_batch_size, original_seq_len, k]
-                    # idx: [1, packed_seq_len, k] -> [original_batch_size, original_seq_len, k]
-
-                    # Create tensors to store unpacked results
                     unpacked_vals = torch.zeros(
                         (original_batch_size, original_seq_len, k),
                         dtype=vals.dtype,
@@ -1561,8 +1576,12 @@ class DTensorPolicyWorker:
                         dtype=idx.dtype,
                         device=idx.device,
                     )
+                    unpacked_tail = torch.zeros(
+                        (original_batch_size, original_seq_len),
+                        dtype=tail_prob.dtype,
+                        device=tail_prob.device,
+                    )
 
-                    # Get cumulative sequence lengths for unpacking
                     cu_seqlens = flash_attn_kwargs.cu_seqlens_q
 
                     for i in range(original_batch_size):
@@ -1570,41 +1589,41 @@ class DTensorPolicyWorker:
                         end = cu_seqlens[i + 1].item()
                         seq_len_actual = input_lengths[i].item()
 
-                        # Extract the corresponding portion from packed results
-                        # Note: vals and idx are [1, packed_seq_len, k] due to packing
                         unpacked_vals[i, :seq_len_actual, :] = vals[0, start:end, :]
                         unpacked_idx[i, :seq_len_actual, :] = idx[0, start:end, :]
+                        unpacked_tail[i, :seq_len_actual] = tail_prob[0, start:end]
 
-                    # Replace with unpacked results
                     vals = unpacked_vals
                     idx = unpacked_idx
+                    tail_prob = unpacked_tail
 
-                    # Update batch_size and seq_len for consistency
                     batch_size = original_batch_size
                     seq_len = original_seq_len
 
-                # Keep only real sequence tokens (no trimming here; padded positions can be masked downstream)
-                # Shapes remain [B, S, k].
                 out_topk_vals.append(vals.cpu())
                 out_topk_idx.append(idx.cpu())
+                out_topk_tail.append(tail_prob.cpu())
 
         ret = BatchedDataDict[Any]()
-        # Pad each micro-batch result on sequence dim to common length (S), similar to get_logprobs
         all_topk_vals_padded = []
         all_topk_idx_padded = []
+        all_topk_tail_padded = []
         target_seq_len = seq_dim_size
-        for vals, idx in zip(out_topk_vals, out_topk_idx):
+        for vals, idx, tp in zip(out_topk_vals, out_topk_idx, out_topk_tail):
             pad_needed = target_seq_len - vals.shape[1]
             if pad_needed > 0:
-                # pad along sequence dimension (second dim): (last_dim_pad_left, last_dim_pad_right, seq_pad_left, seq_pad_right, batch_pad_left, batch_pad_right)
                 vals = torch.nn.functional.pad(
                     vals, (0, 0, 0, pad_needed, 0, 0), mode="constant", value=0.0
                 )
                 idx = torch.nn.functional.pad(
                     idx, (0, 0, 0, pad_needed, 0, 0), mode="constant", value=0
                 )
+                tp = torch.nn.functional.pad(
+                    tp, (0, pad_needed, 0, 0), mode="constant", value=0.0
+                )
             all_topk_vals_padded.append(vals)
             all_topk_idx_padded.append(idx)
+            all_topk_tail_padded.append(tp)
 
         ret["topk_logits"] = (
             torch.cat(all_topk_vals_padded, dim=0)
@@ -1615,6 +1634,11 @@ class DTensorPolicyWorker:
             torch.cat(all_topk_idx_padded, dim=0)
             if len(all_topk_idx_padded) > 1
             else all_topk_idx_padded[0]
+        ).cpu()
+        ret["topk_tail_prob"] = (
+            torch.cat(all_topk_tail_padded, dim=0)
+            if len(all_topk_tail_padded) > 1
+            else all_topk_tail_padded[0]
         ).cpu()
         return ret
 

@@ -7,6 +7,7 @@ distillation:
   max_val_samples: 256
 loss_fn:
   kl_type: reverse
+  acp_enabled: false
 checkpointing:
   checkpoint_dir: checkpoints/distillation-qwen3-32b-to-4b-base-dynamicbatch
 policy:

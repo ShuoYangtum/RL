@@ -429,10 +429,12 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
         worker_batches = self.worker_group.get_all_worker_results(futures)
         all_topk_logits = [wb["topk_logits"] for wb in worker_batches]
         all_topk_indices = [wb["topk_indices"] for wb in worker_batches]
+        all_topk_tail_prob = [wb["topk_tail_prob"] for wb in worker_batches]
 
         stacked: BatchedDataDict[TopkLogitsOutputSpec] = BatchedDataDict()
         stacked["topk_logits"] = torch.cat(all_topk_logits, dim=0)
         stacked["topk_indices"] = torch.cat(all_topk_indices, dim=0)
+        stacked["topk_tail_prob"] = torch.cat(all_topk_tail_prob, dim=0)
 
         if self.use_dynamic_batches or self.use_sequence_packing:
             stacked.reorder_data(unsorted_data_indices)

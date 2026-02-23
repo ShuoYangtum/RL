@@ -1431,6 +1431,7 @@ def setup_distillation_test_data(batch_size=2, seq_len=4, vocab_size=8, topk=64)
     teacher_topk_indices = torch.randint(
         0, vocab_size, (batch_size, seq_len, topk), device=device
     )
+    teacher_topk_tail_prob = torch.rand((batch_size, seq_len), device=device) * 0.1
 
     data = {
         "input_ids": input_ids,
@@ -1439,6 +1440,7 @@ def setup_distillation_test_data(batch_size=2, seq_len=4, vocab_size=8, topk=64)
         "sample_mask": sample_mask,
         "teacher_topk_logits": teacher_topk_logits,
         "teacher_topk_indices": teacher_topk_indices,
+        "teacher_topk_tail_prob": teacher_topk_tail_prob,
     }
 
     # Create student logits
@@ -1455,7 +1457,7 @@ def test_distillation_loss_forward_kl():
         {
             "kl_type": "forward",
             "mixed_kl_weight": 0.5,
-            "zero_outside_topk": False,
+            "acp_enabled": False, "acp_square_penalty_weight": 1.0, "acp_excess_penalty_weight": 1.0,
         }
     )
 
@@ -1486,7 +1488,7 @@ def test_distillation_loss_reverse_kl():
         {
             "kl_type": "reverse",
             "mixed_kl_weight": 0.5,
-            "zero_outside_topk": False,
+            "acp_enabled": False, "acp_square_penalty_weight": 1.0, "acp_excess_penalty_weight": 1.0,
         }
     )
 
@@ -1518,7 +1520,7 @@ def test_distillation_loss_mixed_kl():
         {
             "kl_type": "mixed",
             "mixed_kl_weight": mixed_kl_weight,
-            "zero_outside_topk": False,
+            "acp_enabled": False, "acp_square_penalty_weight": 1.0, "acp_excess_penalty_weight": 1.0,
         }
     )
 
@@ -1553,7 +1555,7 @@ def test_distillation_loss_topk_filtering():
             {
                 "kl_type": "forward",
                 "mixed_kl_weight": 0.5,
-                "zero_outside_topk": False,
+                "acp_enabled": False, "acp_square_penalty_weight": 1.0, "acp_excess_penalty_weight": 1.0,
             }
         )
 
@@ -1590,7 +1592,7 @@ def test_distillation_loss_invalid_k_zero():
         {
             "kl_type": "forward",
             "mixed_kl_weight": 0.5,
-            "zero_outside_topk": False,
+            "acp_enabled": False, "acp_square_penalty_weight": 1.0, "acp_excess_penalty_weight": 1.0,
         }
     )
 
@@ -1606,9 +1608,9 @@ def test_distillation_loss_invalid_k_zero():
         )
 
 
-def test_distillation_loss_zero_outside_topk():
-    """Test zeroing outside top-k functionality with various k values."""
-    # Test with different k values for zero_outside_topk (excluding k=0 which should be invalid)
+def test_distillation_loss_acp():
+    """Test ACP (Adaptive Continuous Penalty) functionality with various k values."""
+    # Test with different k values for ACP (excluding k=0 which should be invalid)
     k_values = [1, 32, 64, 1000000]  # Valid k values
 
     for k in k_values:
@@ -1618,7 +1620,7 @@ def test_distillation_loss_zero_outside_topk():
             {
                 "kl_type": "forward",
                 "mixed_kl_weight": 0.5,
-                "zero_outside_topk": True,
+                "acp_enabled": True, "acp_square_penalty_weight": 1.0, "acp_excess_penalty_weight": 1.0,
             }
         )
 
@@ -1657,7 +1659,7 @@ def test_distillation_loss_gradient_flow():
         {
             "kl_type": "forward",
             "mixed_kl_weight": 0.5,
-            "zero_outside_topk": False,
+            "acp_enabled": False, "acp_square_penalty_weight": 1.0, "acp_excess_penalty_weight": 1.0,
         }
     )
 
@@ -1688,7 +1690,7 @@ def test_distillation_loss_edge_cases():
         {
             "kl_type": "forward",
             "mixed_kl_weight": 0.5,
-            "zero_outside_topk": False,
+            "acp_enabled": False, "acp_square_penalty_weight": 1.0, "acp_excess_penalty_weight": 1.0,
         }
     )
 
@@ -1738,23 +1740,23 @@ def test_distillation_loss_fn_initialization():
     default_config = {
         "kl_type": "forward",
         "mixed_kl_weight": 0.5,
-        "zero_outside_topk": False,
+        "acp_enabled": False, "acp_square_penalty_weight": 1.0, "acp_excess_penalty_weight": 1.0,
     }
     loss_fn = DistillationLossFn(default_config)
     assert loss_fn.kl_type == "forward"
     assert loss_fn.mixed_kl_weight == 0.5
-    assert not loss_fn.zero_outside_topk
+    assert not loss_fn.acp_enabled
 
     # Test with custom values
     custom_config = {
         "kl_type": "reverse",
         "mixed_kl_weight": 0.3,
-        "zero_outside_topk": True,
+        "acp_enabled": True, "acp_square_penalty_weight": 1.0, "acp_excess_penalty_weight": 1.0,
     }
     loss_fn = DistillationLossFn(custom_config)
     assert loss_fn.kl_type == "reverse"
     assert loss_fn.mixed_kl_weight == 0.3
-    assert loss_fn.zero_outside_topk
+    assert loss_fn.acp_enabled
 
 
 def test_distillation_loss_fn_call():
@@ -1765,7 +1767,7 @@ def test_distillation_loss_fn_call():
         {
             "kl_type": "forward",
             "mixed_kl_weight": 0.5,
-            "zero_outside_topk": False,
+            "acp_enabled": False, "acp_square_penalty_weight": 1.0, "acp_excess_penalty_weight": 1.0,
         }
     )
 

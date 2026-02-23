@@ -23,8 +23,8 @@ from nemo_rl.algorithms.utils import (
 )
 from nemo_rl.distributed.batched_data_dict import BatchedDataDict
 from nemo_rl.distributed.model_utils import (
-    ChunkedDistributedEntropy,
     ChunkedDistributedGatherLogprob,
+    ChunkedDistributedSumOfSquaredProbs,
     _get_tokens_on_this_cp_rank,
     allgather_cp_sharded_tensor,
     from_parallel_logits_to_logprobs,
@@ -829,9 +829,11 @@ class SequencePackingLossWrapper:
 
 
 class DistillationLossConfig(TypedDict):
-    kl_type: str
+    kl_type: str  # "forward", "reverse", "mixed" (used when acp_enabled=False)
     mixed_kl_weight: float
-    zero_outside_topk: bool
+    acp_enabled: bool
+    acp_square_penalty_weight: float  # λ1
+    acp_excess_penalty_weight: float  # λ2
 
 
 class DistillationLossDataDict(TypedDict):
@@ -841,22 +843,286 @@ class DistillationLossDataDict(TypedDict):
     sample_mask: torch.Tensor
     teacher_topk_logits: torch.Tensor
     teacher_topk_indices: torch.Tensor
+    teacher_topk_tail_prob: torch.Tensor  # B = 1 - Σ_{i ∈ V_k} p_i, shape [B, S]
 
 
 class DistillationLossFn(LossFunction):
-    """Distillation loss function."""
+    """Distillation loss function supporting standard KL and ACP modes.
+
+    Standard mode (acp_enabled=False):
+        Gathers student logits at teacher top-k positions, applies log_softmax
+        within the top-k set, then computes forward/reverse/mixed KL divergence.
+
+    ACP mode (acp_enabled=True):
+        Adaptive Continuous Penalty - uses full-vocabulary softmax for the student,
+        computes forward KL on top-k positions using actual (un-renormalized)
+        teacher probabilities, plus two penalty terms:
+          - Square penalty: λ1 * Σ_{i ∉ V_k} q_i²
+          - Excess penalty: λ2 * (max(0, U_out - B))²
+        where U_out is the student's total probability outside top-k
+        and B is the teacher's tail probability.
+    """
 
     def __init__(self, cfg: DistillationLossConfig):
         self.kl_type = cfg["kl_type"]
         self.mixed_kl_weight = cfg["mixed_kl_weight"]
-        self.zero_outside_topk = cfg["zero_outside_topk"]
-        self.log_infinitesimal = -100
+        self.acp_enabled = cfg.get("acp_enabled", False)
+        self.acp_square_penalty_weight = cfg.get("acp_square_penalty_weight", 1.0)
+        self.acp_excess_penalty_weight = cfg.get("acp_excess_penalty_weight", 1.0)
         self.loss_type = LossType.TOKEN_LEVEL
 
         assert self.kl_type in ["forward", "reverse", "mixed"], "Invalid KL type"
         assert self.mixed_kl_weight >= 0 and self.mixed_kl_weight <= 1, (
             "Invalid mixed KL weight"
         )
+
+    def _setup_parallel_info(
+        self,
+        next_token_logits: torch.Tensor,
+        teacher_topk_indices: torch.Tensor,
+        context_parallel_group: Optional[torch.distributed.ProcessGroup],
+        vocab_parallel_rank: Optional[int],
+        vocab_parallel_group: Optional[torch.distributed.ProcessGroup],
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.distributed.ProcessGroup],
+        Optional[torch.distributed.ProcessGroup],
+        int,
+        int,
+        int,
+    ]:
+        """Resolve TP/CP parallel info. Returns (logits_tensor, teacher_topk_indices,
+        parallel_group, cp_group, cp_size, vocab_start_index, vocab_end_index)."""
+        cp_group = context_parallel_group
+        cp_size = (
+            1 if cp_group is None else torch.distributed.get_world_size(cp_group)
+        )
+
+        if vocab_parallel_group is not None:
+            assert vocab_parallel_rank is not None
+            V_local = int(next_token_logits.shape[-1])
+            return (
+                next_token_logits,
+                teacher_topk_indices,
+                vocab_parallel_group,
+                cp_group,
+                cp_size,
+                vocab_parallel_rank * V_local,
+                (vocab_parallel_rank + 1) * V_local,
+            )
+
+        if isinstance(next_token_logits, torch.distributed.tensor.DTensor):
+            device_mesh = next_token_logits.device_mesh
+            tp_group = device_mesh.get_group("tp")
+            tp_rank = tp_group.rank()
+            local_logits = next_token_logits.to_local()
+            V_local = int(local_logits.shape[-1])
+            teacher_topk_indices = teacher_topk_indices.to(local_logits.device)
+            if (
+                device_mesh.mesh_dim_names is not None
+                and "cp" in device_mesh.mesh_dim_names
+            ):
+                cp_group = device_mesh.get_group("cp")
+                cp_size = cp_group.size()
+            else:
+                cp_group = None
+                cp_size = 1
+            return (
+                local_logits,
+                teacher_topk_indices,
+                tp_group,
+                cp_group,
+                cp_size,
+                tp_rank * V_local,
+                (tp_rank + 1) * V_local,
+            )
+
+        return (next_token_logits, teacher_topk_indices, None, cp_group, cp_size, 0, 0)
+
+    def _compute_acp_loss(
+        self,
+        logits_tensor: torch.Tensor,
+        teacher_topk_logits: torch.Tensor,
+        teacher_topk_indices: torch.Tensor,
+        teacher_topk_tail_prob: torch.Tensor,
+        parallel_group: Optional[torch.distributed.ProcessGroup],
+        cp_group: Optional[torch.distributed.ProcessGroup],
+        cp_size: int,
+        vocab_start_index: int,
+        vocab_end_index: int,
+    ) -> torch.Tensor:
+        """Compute ACP per-token loss: FKL-k + λ1·square_penalty + λ2·excess_penalty."""
+        if parallel_group is not None:
+            indices_local = teacher_topk_indices
+            pad_len = 0
+            if cp_size > 1:
+                pad_len = (
+                    logits_tensor.shape[1] * cp_size - indices_local.shape[1]
+                )
+                if pad_len > 0:
+                    indices_local = torch.nn.functional.pad(
+                        indices_local, (0, 0, 0, pad_len), value=0
+                    )
+                cp_rank = torch.distributed.get_rank(cp_group)
+                indices_local = _get_tokens_on_this_cp_rank(
+                    indices_local, cp_rank, cp_size, seq_dim=1
+                )
+
+            S_local = int(logits_tensor.shape[1])
+            chunk_size = max(1, min(S_local, 1024))
+
+            student_topk_logprobs = ChunkedDistributedGatherLogprob.apply(  # type: ignore
+                logits_tensor,
+                indices_local,
+                vocab_start_index,
+                vocab_end_index,
+                chunk_size,
+                parallel_group,
+                False,
+            )
+            sum_sq_all = ChunkedDistributedSumOfSquaredProbs.apply(  # type: ignore
+                logits_tensor,
+                chunk_size,
+                parallel_group,
+                False,
+            )
+
+            if cp_size > 1:
+                student_topk_logprobs = allgather_cp_sharded_tensor(
+                    student_topk_logprobs, cp_group, seq_dim=1
+                )
+                sum_sq_all = allgather_cp_sharded_tensor(
+                    sum_sq_all, cp_group, seq_dim=1
+                )
+                if pad_len > 0:
+                    student_topk_logprobs = student_topk_logprobs[:, :-pad_len, :]
+                    sum_sq_all = sum_sq_all[:, :-pad_len]
+        else:
+            student_logprobs = torch.nn.functional.log_softmax(
+                logits_tensor, dim=-1
+            )
+            student_topk_logprobs = student_logprobs.gather(
+                dim=-1, index=teacher_topk_indices.to(student_logprobs.device)
+            )
+            student_probs_full = student_logprobs.exp()
+            sum_sq_all = (student_probs_full * student_probs_full).sum(dim=-1)
+
+        # Next-token alignment (drop last position)
+        student_topk_logprobs = student_topk_logprobs[:, :-1, :]  # [B, S-1, k]
+        sum_sq_all = sum_sq_all[:, :-1]  # [B, S-1]
+        teacher_topk_logits = teacher_topk_logits.to(
+            student_topk_logprobs.device, dtype=student_topk_logprobs.dtype
+        )
+        teacher_topk_tail_prob = teacher_topk_tail_prob.to(
+            student_topk_logprobs.device, dtype=student_topk_logprobs.dtype
+        )
+        teacher_topk_tail_prob = teacher_topk_tail_prob[:, :-1]  # [B, S-1]
+
+        # Recover actual teacher probabilities from renormalized top-k logits + tail prob
+        teacher_topk_logprobs_renorm = torch.nn.functional.log_softmax(
+            teacher_topk_logits[:, :-1, :], dim=-1
+        )
+        S_k = (1.0 - teacher_topk_tail_prob).clamp(min=1e-10)  # [B, S-1]
+        log_S_k = S_k.log().unsqueeze(-1)  # [B, S-1, 1]
+        teacher_topk_log_actual = teacher_topk_logprobs_renorm + log_S_k
+        teacher_topk_probs_actual = teacher_topk_log_actual.exp()  # [B, S-1, k]
+
+        student_topk_probs = student_topk_logprobs.exp()  # [B, S-1, k]
+
+        # --- FKL-k: Σ_{i ∈ V_k} p_i * log(p_i / q_i) ---
+        fkl_k = (
+            teacher_topk_probs_actual
+            * (teacher_topk_log_actual - student_topk_logprobs)
+        ).sum(dim=-1)  # [B, S-1]
+
+        # --- Square penalty: Σ_{i ∉ V_k} q_i² ---
+        topk_sq_sum = (student_topk_probs * student_topk_probs).sum(
+            dim=-1
+        )  # [B, S-1]
+        non_topk_sq_sum = (sum_sq_all - topk_sq_sum).clamp(min=0.0)
+
+        # --- Excess penalty: (max(0, U_out - B))² ---
+        U_out = 1.0 - student_topk_probs.sum(dim=-1)  # [B, S-1]
+        excess = torch.clamp(U_out - teacher_topk_tail_prob, min=0.0)
+        excess_penalty = excess * excess
+
+        return (
+            fkl_k
+            + self.acp_square_penalty_weight * non_topk_sq_sum
+            + self.acp_excess_penalty_weight * excess_penalty
+        )
+
+    def _compute_standard_kl_loss(
+        self,
+        logits_tensor: torch.Tensor,
+        teacher_topk_logits: torch.Tensor,
+        teacher_topk_indices: torch.Tensor,
+        parallel_group: Optional[torch.distributed.ProcessGroup],
+        cp_group: Optional[torch.distributed.ProcessGroup],
+        cp_size: int,
+        vocab_start_index: int,
+        vocab_end_index: int,
+    ) -> torch.Tensor:
+        """Compute standard top-k KL divergence (forward / reverse / mixed)."""
+        if (parallel_group is not None) or (cp_size > 1):
+            student_topk_logits = gather_logits_at_global_indices(
+                logits_tensor,
+                teacher_topk_indices,
+                tp_group=parallel_group,
+                cp_group=cp_group,
+                vocab_start_index=(
+                    vocab_start_index if parallel_group is not None else 0
+                ),
+                vocab_end_index=(
+                    vocab_end_index
+                    if parallel_group is not None
+                    else int(logits_tensor.shape[-1])
+                ),
+            )
+        else:
+            student_topk_logits = logits_tensor.gather(
+                dim=-1, index=teacher_topk_indices.to(logits_tensor.device)
+            )
+        student_topk_logprobs = torch.nn.functional.log_softmax(
+            student_topk_logits, dim=-1
+        )
+
+        teacher_topk_logits = teacher_topk_logits.to(
+            student_topk_logprobs.device, dtype=student_topk_logprobs.dtype
+        )
+        teacher_topk_logprobs = torch.nn.functional.log_softmax(
+            teacher_topk_logits, dim=-1
+        )
+
+        # Next-token alignment
+        teacher_topk_logprobs = teacher_topk_logprobs[:, :-1, :]
+        student_topk_logprobs = student_topk_logprobs[:, :-1, :]
+
+        student_probs = student_topk_logprobs.exp()
+        teacher_probs = teacher_topk_logprobs.exp()
+
+        if self.kl_type == "forward":
+            per_token_kl = teacher_probs * (
+                teacher_topk_logprobs - student_topk_logprobs
+            )
+        elif self.kl_type == "reverse":
+            per_token_kl = student_probs * (
+                student_topk_logprobs - teacher_topk_logprobs
+            )
+        else:
+            kl_forward = teacher_probs * (
+                teacher_topk_logprobs - student_topk_logprobs
+            )
+            kl_reverse = student_probs * (
+                student_topk_logprobs - teacher_topk_logprobs
+            )
+            per_token_kl = (
+                self.mixed_kl_weight * kl_forward
+                + (1.0 - self.mixed_kl_weight) * kl_reverse
+            )
+
+        return per_token_kl.sum(dim=-1)  # [B, S-1]
 
     def __call__(
         self,
@@ -869,18 +1135,11 @@ class DistillationLossFn(LossFunction):
         context_parallel_group: Optional[torch.distributed.ProcessGroup] = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Compute distillation loss between teacher and student logits."""
-        # Basic shapes
         input_ids = data["input_ids"]
         batch_size = input_ids.shape[0]
 
-        # CP support: get CP group and size
-        cp_group = context_parallel_group
-        cp_size = 1 if cp_group is None else torch.distributed.get_world_size(cp_group)
-
-        # Ensure float32 for stability (match other losses)
         next_token_logits = next_token_logits.to(torch.float32)
-        per_token_kl = None
-        # Preferred truncated-KL path: teacher provides top-k support per position
+
         teacher_topk_logits = data["teacher_topk_logits"]  # [B, S, k]
         teacher_topk_indices = data["teacher_topk_indices"]  # [B, S, k]
 
@@ -890,188 +1149,65 @@ class DistillationLossFn(LossFunction):
                 "topk=0 is not supported as it would result in empty tensor operations."
             )
 
-        # Determine processing path and setup variables
-        if vocab_parallel_group is not None:
-            assert vocab_parallel_rank is not None, (
-                "vocab_parallel_rank must be provided when vocab_parallel_group is provided"
-            )
-            V_local = int(next_token_logits.shape[-1])
-            vocab_start_index = vocab_parallel_rank * V_local
-            vocab_end_index = (vocab_parallel_rank + 1) * V_local
-            parallel_group = vocab_parallel_group
-            logits_tensor = next_token_logits
-        elif isinstance(next_token_logits, torch.distributed.tensor.DTensor):
-            device_mesh = next_token_logits.device_mesh
-            tp_group = device_mesh.get_group("tp")
-            tp_rank = tp_group.rank()
-            local_student_logits = next_token_logits.to_local()
-            V_local = int(local_student_logits.shape[-1])
-            vocab_start_index = tp_rank * V_local
-            vocab_end_index = (tp_rank + 1) * V_local
-            parallel_group = tp_group
-            logits_tensor = local_student_logits
-            teacher_topk_indices = teacher_topk_indices.to(local_student_logits.device)
-            # For DTensor, derive CP group/size from the device mesh to ensure CP-aware alignment
-            if (
-                device_mesh.mesh_dim_names is not None
-                and "cp" in device_mesh.mesh_dim_names
-            ):
-                cp_group = device_mesh.get_group("cp")
-                cp_size = cp_group.size()
-            else:
-                cp_group = None
-                cp_size = 1
-        else:
-            parallel_group = None
-            logits_tensor = next_token_logits
+        (
+            logits_tensor,
+            teacher_topk_indices,
+            parallel_group,
+            cp_group,
+            cp_size,
+            vocab_start_index,
+            vocab_end_index,
+        ) = self._setup_parallel_info(
+            next_token_logits,
+            teacher_topk_indices,
+            context_parallel_group,
+            vocab_parallel_rank,
+            vocab_parallel_group,
+        )
 
-        # Process based on zero_outside_topk setting
-        if self.zero_outside_topk and parallel_group is not None:
-            # Distributed processing with chunking
-            indices_local = teacher_topk_indices
-            pad_len = 0
-            if cp_size > 1:
-                pad_len = logits_tensor.shape[1] * cp_size - indices_local.shape[1]
-                if pad_len > 0:
-                    indices_local = torch.nn.functional.pad(
-                        indices_local, (0, 0, 0, pad_len), value=0
-                    )
-                cp_rank = torch.distributed.get_rank(cp_group)
-                indices_local = _get_tokens_on_this_cp_rank(
-                    indices_local, cp_rank, cp_size, seq_dim=1
-                )
-
-            S_local = int(logits_tensor.shape[1])
-            chunk_size = max(1, min(S_local, 1024))
-            student_topk_logprobs = ChunkedDistributedGatherLogprob.apply(  # type: ignore
+        if self.acp_enabled:
+            teacher_topk_tail_prob = data["teacher_topk_tail_prob"]  # [B, S]
+            per_token_loss = self._compute_acp_loss(
                 logits_tensor,
-                indices_local,
+                teacher_topk_logits,
+                teacher_topk_indices,
+                teacher_topk_tail_prob,
+                parallel_group,
+                cp_group,
+                cp_size,
                 vocab_start_index,
                 vocab_end_index,
-                chunk_size,
+            )
+        else:
+            per_token_loss = self._compute_standard_kl_loss(
+                logits_tensor,
+                teacher_topk_logits,
+                teacher_topk_indices,
                 parallel_group,
-                False,
+                cp_group,
+                cp_size,
+                vocab_start_index,
+                vocab_end_index,
             )
-
-            if self.kl_type != "forward":
-                H_all = ChunkedDistributedEntropy.apply(  # type: ignore
-                    logits_tensor,
-                    chunk_size,
-                    parallel_group,
-                    False,
-                )
-
-            if cp_size > 1:
-                student_topk_logprobs = allgather_cp_sharded_tensor(
-                    student_topk_logprobs, cp_group, seq_dim=1
-                )
-                if self.kl_type != "forward":
-                    H_all = allgather_cp_sharded_tensor(H_all, cp_group, seq_dim=1)
-                if pad_len > 0:
-                    student_topk_logprobs = student_topk_logprobs[:, :-pad_len, :]
-                    if self.kl_type != "forward":
-                        H_all = H_all[:, :-pad_len]
-        elif self.zero_outside_topk:
-            # Non-distributed processing
-            student_logprobs = torch.nn.functional.log_softmax(logits_tensor, dim=-1)
-            student_topk_logprobs = student_logprobs.gather(
-                dim=-1, index=teacher_topk_indices.to(student_logprobs.device)
-            )
-            if self.kl_type != "forward":
-                H_all = (student_logprobs.exp() * student_logprobs).sum(-1)
-        else:
-            # Gather logits at global indices
-            if (parallel_group is not None) or (cp_size > 1):
-                student_topk_logits = gather_logits_at_global_indices(
-                    logits_tensor,
-                    teacher_topk_indices,
-                    tp_group=parallel_group,
-                    cp_group=cp_group,
-                    vocab_start_index=(
-                        vocab_start_index if parallel_group is not None else 0
-                    ),
-                    vocab_end_index=(
-                        vocab_end_index
-                        if parallel_group is not None
-                        else int(logits_tensor.shape[-1])
-                    ),
-                )
-            else:
-                student_topk_logits = logits_tensor.gather(
-                    dim=-1, index=teacher_topk_indices.to(logits_tensor.device)
-                )
-            student_topk_logprobs = torch.nn.functional.log_softmax(
-                student_topk_logits, dim=-1
-            )
-
-        # Move teacher tensors to the same device/dtype as student_topk_logits
-        teacher_topk_logits = teacher_topk_logits.to(
-            student_topk_logprobs.device, dtype=student_topk_logprobs.dtype
-        )
-        teacher_topk_logprobs = torch.nn.functional.log_softmax(
-            teacher_topk_logits, dim=-1
-        )
-
-        # Single point of next-token alignment after TP/CP processing
-        teacher_topk_logprobs = teacher_topk_logprobs[:, :-1, :]
-        student_topk_logprobs = student_topk_logprobs[:, :-1, :]
-        if self.zero_outside_topk and self.kl_type != "forward":
-            # Align H_all with next-token prediction
-            H_all = H_all[:, :-1]
-
-        student_probs = student_topk_logprobs.exp()  # [B, S-1, k]
-        teacher_probs = teacher_topk_logprobs.exp()  # [B, S-1, k]
-
-        loss_correction_term = torch.zeros_like(student_probs[..., 0])  # [B, S-1]
-        if self.zero_outside_topk and self.kl_type != "forward":
-            H_rest = H_all - (student_probs * student_topk_logprobs).sum(-1)
-            P_rest = 1 - (student_probs.sum(-1))
-            # The entropy and prob of the rest of the tokens [B, S-1]
-            loss_correction_term = H_rest - self.log_infinitesimal * P_rest  # [B, S-1]
-            if self.kl_type == "mixed":
-                loss_correction_term = loss_correction_term * (
-                    1.0 - self.mixed_kl_weight
-                )
-
-        if self.kl_type == "forward":
-            per_token_kl = teacher_probs * (
-                teacher_topk_logprobs - student_topk_logprobs
-            )
-        elif self.kl_type == "reverse":
-            per_token_kl = student_probs * (
-                student_topk_logprobs - teacher_topk_logprobs
-            )
-        else:
-            # mixed KL
-            kl_forward = teacher_probs * (teacher_topk_logprobs - student_topk_logprobs)
-            kl_reverse = student_probs * (student_topk_logprobs - teacher_topk_logprobs)
-            per_token_kl = (
-                self.mixed_kl_weight * kl_forward
-                + (1.0 - self.mixed_kl_weight) * kl_reverse
-            )
-
-        per_token_kl = per_token_kl.sum(dim=-1) + loss_correction_term  # [B, S-1]
 
         # Masking and reduction
         if "token_mask" in data and "sample_mask" in data:
             token_mask = data["token_mask"][:, 1:]
             sample_mask = data["sample_mask"]
-            # Align mask length to current per_token_kl
-            max_len = per_token_kl.shape[1]
+            max_len = per_token_loss.shape[1]
             token_mask = token_mask[:, :max_len]
-            mask = token_mask * sample_mask.unsqueeze(-1)  # [B, S-1]
-            # align mask shape to per_token_kl
-            kl_loss = masked_mean(
-                per_token_kl,
+            mask = token_mask * sample_mask.unsqueeze(-1)
+            loss = masked_mean(
+                per_token_loss,
                 mask,
                 global_normalization_factor=global_valid_toks,
             )
         else:
-            kl_loss = per_token_kl.mean()
+            loss = per_token_loss.mean()
 
         metrics = {
-            "loss": float(kl_loss.item()) if kl_loss.ndim == 0 else kl_loss,
+            "loss": float(loss.item()) if loss.ndim == 0 else loss,
             "num_valid_samples": int(batch_size),
         }
 
-        return kl_loss, metrics
+        return loss, metrics
